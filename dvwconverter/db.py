@@ -29,7 +29,9 @@ CREATE TABLE IF NOT EXISTS file_header (
     lastchange_prg    TEXT,
     lastchange_rel    TEXT,
     lastchange_ver    TEXT,
-    lastchange_nam    TEXT
+    lastchange_nam    TEXT,
+    -- "utf-8" (DataVolley 4) or "windows-1252" (older versions): the export uses the same
+    encoding          TEXT
 );
 
 CREATE TABLE IF NOT EXISTS match (
@@ -214,6 +216,7 @@ CREATE TABLE IF NOT EXISTS scout_event (
     file_header_id    INTEGER REFERENCES file_header(id),
     event_order       INTEGER,
     raw               TEXT,
+    -- H = prefix "*" (home, first team in [3TEAMS]); V = prefix "a" (visiting)
     team              TEXT,
     player_number     INTEGER,
     skill             TEXT,
@@ -224,16 +227,27 @@ CREATE TABLE IF NOT EXISTS scout_event (
     start_zone        TEXT,
     end_zone          TEXT,
     end_subzone       TEXT,
-    -- Confirmed: "p"=action won the point, "s"=in-rally action, NULL=non-skill line
+    -- Code positions after the zones (see README_verbose)
+    target_attack     TEXT,
+    skill_subtype     TEXT,
+    num_players       TEXT,
+    special_code      TEXT,
+    custom_code       TEXT,
+    -- "s" = point won in side-out, "p" = in break-point; only on rally-ending lines
     point_phase       TEXT,
-    -- Confirmed: attack direction cone (Attack events only): "r"=cross, "s"=line, "p"=pipe
+    -- Attack phase (name kept): "r" = attack after reception, "p"/"s" = transition of serving/receiving team
     attack_cone       TEXT,
+    -- Court grid index 1..10100 (x + (y-1)*100); NULL when not set
+    start_coordinate  INTEGER,
+    mid_coordinate    INTEGER,
+    end_coordinate    INTEGER,
     video_time        TEXT,
     set_number        INTEGER,
-    -- IMPORTANT: these are rotation positions (1-6), NOT match scores
-    -- Actual running scores are in point_visiting_score / point_home_score (parsed from *p/ap lines)
+    -- IMPORTANT: setter positions (1-6) of home / visiting team, NOT match scores
+    -- Running scores are in point_home_score / point_visiting_score (parsed from *p/ap lines)
     home_rotation_pos   INTEGER,
     visiting_rotation_pos INTEGER,
+    -- Names kept for compatibility: tail[11] is the video file number, tail[12] the video time in seconds
     serving_team        INTEGER,
     video_frame         INTEGER,
     -- 12 individual jersey fields: home slots 1-6, visiting slots 1-6
@@ -249,7 +263,7 @@ CREATE TABLE IF NOT EXISTS scout_event (
     rotation_visiting_4 INTEGER,
     rotation_visiting_5 INTEGER,
     rotation_visiting_6 INTEGER,
-    -- Parsed from *p/ap body: running score at time of point (visiting:home ordering)
+    -- Parsed from *p/ap body: running score after the point (the body is home:visiting)
     point_visiting_score INTEGER,
     point_home_score     INTEGER,
     -- Parsed from *z/az: new rotation position after rotation
@@ -257,8 +271,9 @@ CREATE TABLE IF NOT EXISTS scout_event (
     -- Parsed from *c/ac: substitution jerseys
     sub_out_jersey       INTEGER,
     sub_in_jersey        INTEGER,
-    -- Parsed from *P/aP: jersey of the server in lineup
+    -- Parsed from *P/aP: jersey of the setter (old name lineup_server_jersey kept, same value)
     lineup_server_jersey INTEGER,
+    setter_jersey        INTEGER,
     is_set_start        INTEGER,
     is_rotation       INTEGER,
     is_point          INTEGER,
@@ -278,6 +293,17 @@ CREATE TABLE IF NOT EXISTS scout_event (
 # This lets existing databases from older versions be imported into without
 # deleting and recreating the file -- just re-run dvw2db on the same .db.
 _MIGRATIONS: list[tuple[str, str, str]] = [
+    # v0.4.0 -> v0.5.0
+    ("file_header",        "encoding",              "TEXT"),
+    ("scout_event",        "target_attack",         "TEXT"),
+    ("scout_event",        "skill_subtype",         "TEXT"),
+    ("scout_event",        "num_players",           "TEXT"),
+    ("scout_event",        "special_code",          "TEXT"),
+    ("scout_event",        "custom_code",           "TEXT"),
+    ("scout_event",        "start_coordinate",      "INTEGER"),
+    ("scout_event",        "mid_coordinate",        "INTEGER"),
+    ("scout_event",        "end_coordinate",        "INTEGER"),
+    ("scout_event",        "setter_jersey",         "INTEGER"),
     # current -> next (raw_line verbatim write-back)
     ("match",              "raw_line1",           "TEXT"),
     ("match",              "raw_line2",           "TEXT"),
@@ -369,8 +395,8 @@ def dvw_to_db(dvw: DvwFile, db_path: str) -> int:
             (source_path,file_format,generator_day,generator_idp,
              generator_prg,generator_rel,generator_ver,generator_nam,
              lastchange_day,lastchange_idp,lastchange_prg,
-             lastchange_rel,lastchange_ver,lastchange_nam)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", (
+             lastchange_rel,lastchange_ver,lastchange_nam,encoding)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", (
             dvw.source_path,
             dvw.header.file_format, dvw.header.generator_day,
             dvw.header.generator_idp, dvw.header.generator_prg,
@@ -378,7 +404,7 @@ def dvw_to_db(dvw: DvwFile, db_path: str) -> int:
             dvw.header.generator_nam, dvw.header.lastchange_day,
             dvw.header.lastchange_idp, dvw.header.lastchange_prg,
             dvw.header.lastchange_rel, dvw.header.lastchange_ver,
-            dvw.header.lastchange_nam,
+            dvw.header.lastchange_nam, dvw.header.encoding,
         ))
         fhid = cur.lastrowid
 
@@ -505,7 +531,8 @@ def dvw_to_db(dvw: DvwFile, db_path: str) -> int:
                 (file_header_id,event_order,raw,
                  team,player_number,skill,skill_type,evaluation,
                  attack_code,setter_code,start_zone,end_zone,end_subzone,
-                 point_phase,attack_cone,video_time,
+                 target_attack,skill_subtype,num_players,special_code,custom_code,
+                 point_phase,attack_cone,start_coordinate,mid_coordinate,end_coordinate,video_time,
                  set_number,home_rotation_pos,visiting_rotation_pos,
                  serving_team,video_frame,
                  rotation_home_1,rotation_home_2,rotation_home_3,
@@ -513,14 +540,16 @@ def dvw_to_db(dvw: DvwFile, db_path: str) -> int:
                  rotation_visiting_1,rotation_visiting_2,rotation_visiting_3,
                  rotation_visiting_4,rotation_visiting_5,rotation_visiting_6,
                  point_visiting_score,point_home_score,
-                 rotation_new_pos,sub_out_jersey,sub_in_jersey,lineup_server_jersey,
+                 rotation_new_pos,sub_out_jersey,sub_in_jersey,lineup_server_jersey,setter_jersey,
                  is_set_start,is_rotation,is_point,is_substitution,
                  is_timeout,is_point_consequence,is_lineup)
-                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", (
+                VALUES (""" + ",".join("?" * 55) + """)""", (
                 fhid, i, ev.raw,
                 ev.team, ev.player_number, ev.skill, ev.skill_type, ev.evaluation,
                 ev.attack_code, ev.setter_code, ev.start_zone, ev.end_zone,
-                ev.end_subzone, ev.point_phase, ev.attack_cone, ev.video_time,
+                ev.end_subzone, ev.target_attack, ev.skill_subtype, ev.num_players,
+                ev.special_code, ev.custom_code, ev.point_phase, ev.attack_cone,
+                ev.start_coordinate, ev.mid_coordinate, ev.end_coordinate, ev.video_time,
                 ev.set_number, ev.home_rotation_pos, ev.visiting_rotation_pos,
                 ev.serving_team, ev.video_frame,
                 ev.rotation_home_1, ev.rotation_home_2, ev.rotation_home_3,
@@ -529,7 +558,7 @@ def dvw_to_db(dvw: DvwFile, db_path: str) -> int:
                 ev.rotation_visiting_4, ev.rotation_visiting_5, ev.rotation_visiting_6,
                 ev.point_visiting_score, ev.point_home_score,
                 ev.rotation_new_pos, ev.sub_out_jersey, ev.sub_in_jersey,
-                ev.lineup_server_jersey,
+                ev.lineup_server_jersey, ev.setter_jersey,
                 int(ev.is_set_start), int(ev.is_rotation), int(ev.is_point),
                 int(ev.is_substitution), int(ev.is_timeout),
                 int(ev.is_point_consequence), int(ev.is_lineup),
@@ -585,6 +614,7 @@ def _load_from_db(con: sqlite3.Connection, fhid: int) -> DvwFile:
         lastchange_idp=row["lastchange_idp"], lastchange_prg=row["lastchange_prg"],
         lastchange_rel=row["lastchange_rel"], lastchange_ver=row["lastchange_ver"],
         lastchange_nam=row["lastchange_nam"],
+        encoding=_raw_col(row, "encoding"),
     )
 
     row = con.execute("SELECT * FROM match WHERE file_header_id=?", (fhid,)).fetchone()
@@ -812,7 +842,7 @@ def _write_dvw(dvw: DvwFile, output_dir: str, fhid: int) -> str:
         ("LASTCHANGE-NAM", h.lastchange_nam),
     ]:
         if val is not None:
-            L(f"{key}: {val}")
+            L(f"{key}: {val}" if val else f"{key}:")
 
     m = dvw.match
     L("[3MATCH]")
@@ -904,5 +934,5 @@ def _write_dvw(dvw: DvwFile, output_dir: str, fhid: int) -> str:
     out_path = str(out_dir / f"{stem}.dvw")
 
     with open(out_path, "wb") as fh:
-        fh.write(("\r\n".join(lines) + "\r\n").encode(ENCODING, errors="replace"))
+        fh.write(("\r\n".join(lines) + "\r\n").encode(dvw.header.encoding or ENCODING, errors="replace"))
     return out_path

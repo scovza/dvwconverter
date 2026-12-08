@@ -42,7 +42,7 @@ from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .parser import ENCODING
+from .parser import decode_dvw
 from .db import db_to_dvw
 
 _EXPECTED_SECTIONS: frozenset[str] = frozenset({
@@ -178,7 +178,7 @@ class RoundTripReport:
 def _read_lines(path: str) -> list[str]:
     with open(path, "rb") as fh:
         raw = fh.read()
-    text = raw.decode(ENCODING, errors="replace")
+    text, _ = decode_dvw(raw)
     return [ln.strip() for ln in text.splitlines() if ln.strip()]
 
 

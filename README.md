@@ -2,7 +2,7 @@
 
 A minimal, dependency-free Python tool that converts DataVolley `.dvw` scouting files to SQLite and back.
 
-> **v0.4.0** — Confirmed field renames, extended rally consequence parsing, widened end-subzone capture.
+> **v0.5.0** — Home/visiting and score order corrected, skill codes read at fixed positions, UTF-8 files, byte-identical round trip.
 
 ## Requirements
 
@@ -165,45 +165,51 @@ Plain-text, Windows-1252, CRLF line endings. Targets DataVolley 4.x format `2.0`
 | `[3TEAMS]`             | Team names, coaches, colours |
 | `[3MORE]`              | Venue, city, referee |
 | `[3COMMENTS]`          | Free-text or per-set comments |
-| `[3SET]`               | Per-set scores (visiting-first order) |
+| `[3SET]`               | Per-set scores (home-first order) |
 | `[3PLAYERS-H/V]`       | Player rosters |
 | `[3ATTACKCOMBINATION]` | Attack play-code definitions |
 | `[3SETTERCALL]`        | Setter call definitions |
-| `[3WINNINGSYMBOLS]`    | Per-rally symbol string (opaque) |
+| `[3WINNINGSYMBOLS]`    | Winning/losing evaluations per skill |
 | `[3VIDEO]`             | Linked video file path |
 | `[3SCOUT]`             | Play-by-play events |
 
 ### `[3SCOUT]` event format
 
 ```
-[prefix][nn][S][T][E][combo][~zones~target[subzone]][;tail;fields...]
+[team][nn][skill][type][eval][code 2][target][start zone][end zone][subzone][subtype][players][special][custom][;tail;fields...]
 ```
 
-| Part   | Description |
-|--------|-------------|
-| prefix | `*`=visiting, `a`=home |
-| nn     | Jersey number (zero-padded) |
-| S      | Skill code (S/R/E/A/B/D/F/T/O) |
-| T      | Skill type (H/M/Q/U/T/O, optional) |
-| E      | Evaluation (+/#/-//!/=, optional) |
+Fixed positions; `~` fills an empty one. DataVolley 4 writes the first 15 characters in full.
 
-**Tail fields** (semicolon-separated): 1=`point_phase`, 2=`attack_cone`, 7=`video_time`, 8=`set_number`,
-9=`home_rotation_pos`, 10=`visiting_rotation_pos`, 11=`serving_team`, 12=`video_frame`,
-14–19=`rotation_home_1..6`, 20–25=`rotation_visiting_1..6`.
+| Part    | Description |
+|---------|-------------|
+| team    | `*`=**home**, `a`=visiting |
+| nn      | Jersey number (two digits, `$$`=unknown) |
+| skill   | S/R/E/A/B/D/F |
+| type    | H/M/Q/T/U/N/O |
+| eval    | #/+/!/-///= |
+| code    | Attack code (attacks) or setter call (sets) |
+| target  | Sets: F/B/C/P/S |
+| zones   | Start and end zone 1–9, subzone A–D |
 
-> Tail positions 9 and 10 are **rotation positions (1–6)**, not scores. Running score is in `*p`/`ap` point lines.
+**Tail fields** (semicolon-separated): 1=`point_phase` (`s` side-out / `p` break-point point), 2=attack phase,
+4–6=start/mid/end coordinate, 7=`video_time`, 8=`set_number`, 9/10=home/visiting setter position,
+11=video file number, 12=video time in seconds, 14–19=home lineup, 20–25=visiting lineup.
+
+> Tail positions 9 and 10 are **setter positions (1–6)**, not scores. The running score is in `*p`/`ap` point lines.
 
 **Special lines:**
 
 | Line          | Format      | Decoded fields |
 |---------------|-------------|----------------|
-| Point         | `*p15:12`   | `point_visiting_score`, `point_home_score` |
-| Rotation      | `*z3`       | `rotation_new_pos` |
+| Point         | `*p15:12`   | `point_home_score`, `point_visiting_score` (body is home:visiting) |
+| Setter position | `*z3`     | `rotation_new_pos` |
 | Substitution  | `*c12:17`   | `sub_out_jersey`, `sub_in_jersey` |
-| Lineup        | `*P18>LUp`  | `lineup_server_jersey` |
-| Rally outcome | `a$$&H#`    | `skill`, `evaluation`; `$$&`=hard attack, `$$D`=block/dig, `$$F`=freeball |
+| Setter        | `*P18>LUp`, `*P1` | `setter_jersey` (`>LUp` = starting lineup) |
+| Timeout       | `*T`        | `is_timeout` |
+| Green code    | `a$$&H#`    | `evaluation`: `#` that team won the point, `=` it lost |
 
-> Score ordering: `[3SET]` and point lines use **visiting-first** (`visiting:home`). `[3TEAMS]` lists home first.
+> Score ordering: `[3SET]` and point lines are **home-first**, like `[3TEAMS]`.
 
 ## SQLite Schema
 
@@ -211,24 +217,36 @@ All tables carry a `file_header_id` FK. Key tables:
 
 - **`match`** — date, season, league, phase, match_number, home_indicator, competition_code, home_away, opponent_home_away, federation_match_id, category_code, scout_license_id
 - **`team`** — team_index (0=home, 1=visiting), team_id, team_name, sets_won, coach, assistant_coach, team_color
-- **`set_score`** — set_number, played, score_8/16/21, final_score, duration (all scores visiting-first)
+- **`set_score`** — set_number, played, score_8/16/21, final_score, duration (all scores home-first)
 - **`player`** — number, role (1=Libero…5=Setter), special_role (L/C/""), starting_position_s1–s5, foreign_player
-- **`scout_event`** — full decoded event with `raw` column for lossless reconstruction; includes `end_subzone`, `point_phase`, `attack_cone`, all special-event fields, and 12 rotation jersey columns
+- **`scout_event`** — full decoded event with `raw` column for lossless reconstruction; includes every code position (zones, subzone, subtype, players, special and custom code), coordinates, `point_phase`, all special-event fields, and 12 rotation jersey columns
 
 ## Known Limitations
 
 - No official specification — format reverse-engineered from real files.
 - Targets DataVolley 4.x format `2.0` only; lite edition files have shorter `[3MATCH]` lines.
-- Files are Windows-1252 (`errors="replace"`).
-- Non-scout sections may differ from originals in trailing whitespace; scout lines are always lossless.
+- UTF-8 files (DataVolley 4) and Windows-1252 files (older versions) are read and written back in their own encoding.
+- Scout lines are always lossless; DataVolley 4 files come back identical byte for byte.
 
 ## Undecoded Fields
 
 - `[3MATCH]` `field9` (constant `"1"`) and `field11` (constant `"0"`) — meaning unknown.
 - `[3MORE]` `duration1`/`duration2` — suspected warm-up or break timing; semantics unresolved.
-- `[3WINNINGSYMBOLS]` — per-rally symbol string; encoding not decoded.
 
 ## Release Notes
+
+### v0.5.0 — 2026-12-08
+
+- **Fixed:** `*` is the home team and `a` the visiting team (`team` H/V was swapped).
+- **Fixed:** point lines and `[3SET]` are home-first (`point_home_score`/`point_visiting_score` were swapped).
+- **Fixed:** skill codes are read at fixed positions; zones, subzone and skill type `N` were misread.
+- **Fixed:** `*P` is the setter (`setter_jersey`); player start position `*` = entered as a substitute.
+- **Fixed:** empty header keys (`GENERATOR-IDP:`) are kept; the round trip of DataVolley 4 files is byte-identical.
+- New columns: `target_attack`, `skill_subtype`, `num_players`, `special_code`, `custom_code`, coordinates, `setter_jersey`, `file_header.encoding`.
+- UTF-8 files read and written as UTF-8. `[3WINNINGSYMBOLS]` decoded (see README_verbose).
+
+Existing databases are upgraded in place; re-import matches to fill the new fields.
+
 
 ### v0.4.0 — 2026-06-03
 

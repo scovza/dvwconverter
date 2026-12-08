@@ -248,7 +248,7 @@ if rt2:
 | `MatchInfo`         | Match header (date, league, season, scout ID, …)        |
 | `Team`              | Team record                                             |
 | `MoreInfo`          | Venue, referee, internal IDs                            |
-| `SetScore`          | Per-set score snapshots (visiting-first ordering)       |
+| `SetScore`          | Per-set score snapshots (home-first ordering)           |
 | `Player`            | Player roster entry (with `special_role`)               |
 | `AttackCombination` | Attack play-code definition                             |
 | `SetterCall`        | Setter call code definition                             |
@@ -499,19 +499,21 @@ Free-text match comments. When the file stores per-set comments, entries are sem
 
 #### `[3SET]`
 
-Up to 5 lines (one per set). **All score fields use visiting-first order: `visiting_score-home_score`.**
-This is the opposite of `[3TEAMS]` where the home team is listed first.
+Up to 5 lines (one per set). **All score fields use home-first order: `home_score-visiting_score`**,
+the same order as `[3TEAMS]`. Partial scores are taken when the leading team first reaches 8, 16 and 21
+(a set that ends earlier leaves them empty); a one-digit first number is padded with a space: `8 -5`.
+Unplayed sets are written as `True;;;;;;`.
 
 | # | Field         | Example | Notes                             |
 |---|---------------|---------|-----------------------------------|
 | 0 | `played`      | `True`  |                                   |
-| 1 | `score_8`     | `8-4`   | Score at 8 points (visiting-home) |
+| 1 | `score_8`     | `8 -4`  | Score at 8 points (home-visiting) |
 | 2 | `score_16`    | `16-8`  | Score at 16 points                |
 | 3 | `score_21`    | `21-11` | Score at 21 points                |
 | 4 | `final_score` | `25-14` | Final set score                   |
 | 5 | `duration`    | `22`    | Duration in minutes               |
 
-> `final_score = "25-21"` means the visiting team scored 25 and the home team 21.
+> `final_score = "25-21"` means the home team scored 25 and the visiting team 21.
 
 ---
 
@@ -523,7 +525,7 @@ One line per player:
 |-------|------------------------------|-------------------------------------------------------------------------------------|
 | 1     | `number`                     | Jersey number                                                                       |
 | 2     | `player_id`                  | Sequential across both rosters                                                      |
-| 3–5   | `starting_position_s1/s2/s3` | Rotation slot in sets 1–3 (`1`–`6`, `*`=serves first, blank=not in starting lineup) |
+| 3–5   | `starting_position_s1/s2/s3` | Rotation slot in sets 1–3 (`1`–`6`, `*`=entered as a substitute (liberos too), blank=did not play) |
 | 6–7   | `starting_position_s4/s5`    | Rotation slot in sets 4–5; empty for ≤3-set matches                                 |
 | 8     | `short_name`                 | Abbreviated display name                                                            |
 | 9     | `last_name`                  |                                                                                     |
@@ -579,69 +581,83 @@ One line per player:
 
 #### `[3SCOUT]`
 
-Core play-by-play log. Each line is one event.
+Core play-by-play log. Each line is one event. Checked against DataVolley 4 files and the openvolley
+`datavolley` R package.
 
-**Line prefixes:**
+**Team prefix:** `*` = **home** team (first in `[3TEAMS]`, players in `[3PLAYERS-H]`), `a` = **visiting** team.
 
-| Prefix          | Meaning                                     |
-|-----------------|---------------------------------------------|
-| `*`             | Visiting team action                        |
-| `a`             | Home team action                            |
-| `**Nset`        | Set transition (N = new set number)         |
-| `*z` / `az`     | Rotation change                             |
-| `*p` / `ap`     | Point scored                                |
-| `ac` / `*c`     | Substitution                                |
-| `aT` / `*T`     | Timeout                                     |
-| `a$$&` / `*$$&` | Rally outcome — hard attack ended the rally |
-| `a$$D` / `*$$D` | Rally outcome — block/dig ended the rally   |
-| `a$$F` / `*$$F` | Rally outcome — freeball ended the rally    |
-| `*P` / `aP`     | Lineup declaration                          |
+**Line types:**
 
-**Regular skill event format:**
+| Body              | Meaning                                                                                       |
+|-------------------|-----------------------------------------------------------------------------------------------|
+| `*07SM#~~~1~~~~~` | Skill (see below)                                                                             |
+| `*P07>LUp`        | Setter of the starting lineup                                                                 |
+| `*z2>LUp`         | Setter position (1–6) in the starting lineup                                                  |
+| `*P1`             | Setter change during the set (e.g. double substitution); always followed by a `*z` line      |
+| `*z5`             | New setter position, after a side-out or a setter change                                      |
+| `*p12:10`         | Point to that team; running score **home:visiting**                                           |
+| `*c07:01`         | Substitution: 7 out, 1 in (the lineup in the tail already has the new player)                |
+| `*T`              | Timeout                                                                                       |
+| `*$$&H#`          | Green code (see below)                                                                        |
+| `**1set`          | End of set 1; its tail already carries the next set number                                    |
+
+**Skill code** — fixed positions; `~` fills an empty position:
 
 ```
-[prefix][nn][S][T][E][attack/setter_code][~zones~target[subzone]]
+* 07 A H # X5 ~ 4 1 C H 2 ~ [custom]
+| |  | | | |  | | | | | | +-- special code
+| |  | | | |  | | | | | +---- number of players (blockers, receivers)
+| |  | | | |  | | | | +------ skill subtype
+| |  | | | |  | | | +-------- end subzone A-D
+| |  | | | |  | | +---------- end zone 1-9
+| |  | | | |  | +------------ start zone 1-9
+| |  | | | |  +-------------- target attack (sets: F front, B back, C centre, P pipe, S setter)
+| |  | | | +----------------- attack code (A) or setter call (E), 2 chars
+| |  | | +------------------- evaluation # + ! - / =
+| |  | +--------------------- skill type H M Q T U N O
+| |  +----------------------- skill S R E A B D F
+| +-------------------------- jersey, two digits ("$$" = unknown, "00" = not indicated)
++---------------------------- team
 ```
 
-| Part     | Width | Description                                                                                                                                      |
-|----------|-------|--------------------------------------------------------------------------------------------------------------------------------------------------|
-| prefix   | 1     | `*`=visitor, `a`=home                                                                                                                            |
-| nn       | 2     | Jersey number, zero-padded                                                                                                                       |
-| S        | 1     | Skill code                                                                                                                                       |
-| T        | 0–1   | Skill type modifier (optional)                                                                                                                   |
-| E        | 0–1   | Evaluation code (optional)                                                                                                                       |
-| combo    | 2     | Attack code or `Kxx` setter call                                                                                                                 |
-| `~ZZ~TT` | 5     | Start zone ~ end zone                                                                                                                            |
-| subzone  | 0–3   | End-subzone suffix: 2–3 char directional code (RC, RS, LC, SC, SS, NRC, NRS, IRS, …). Present on ~94% of attack events. Stored as `end_subzone`. |
+DataVolley 4 always writes the first 15 characters, trailing `~` included; older versions drop them.
+Zones use the 9-zone grid seen by the team in that half, net at the top:
 
-**Tail fields** (semicolon-separated after the skill body):
+```
+4 3 2     front row (0-3 m)
+7 8 9     middle    (3-6 m)
+5 6 1     back row  (6-9 m)
+```
 
-| Position | Field                    | Notes                                                                              |
-|----------|--------------------------|------------------------------------------------------------------------------------|
-| 1        | `point_phase`            | `"p"`=action won the point; `"s"`=in-rally action; empty=non-skill line            |
-| 2        | `attack_cone`            | Attack events only: `"r"`=cross/right, `"s"`=straight/line, `"p"`=pipe/back-center |
-| 7        | `video_time`             | `HH.MM.SS`                                                                         |
-| 8        | `set_number`             |                                                                                    |
-| 9        | `home_rotation_pos`      | Current rotation position (1–6) of the home team — **not the score**               |
-| 10       | `visiting_rotation_pos`  | Current rotation position (1–6) of the visiting team — **not the score**           |
-| 11       | `serving_team`           | `1`=home serving, `0`=visitor serving                                              |
-| 12       | `video_frame`            |                                                                                    |
-| 13       | _(empty)_                | Structural separator                                                               |
-| 14–19    | `rotation_home_1..6`     | Jersey numbers in each home rotation slot                                          |
-| 20–25    | `rotation_visiting_1..6` | Jersey numbers in each visiting rotation slot                                      |
+Subzones split each zone in four: `C` front-left, `B` front-right, `D` back-left, `A` back-right.
+When `[3MATCH]` field 10 is `C`, attack end zones are cones instead of zones.
 
-**Special-event line formats:**
+Reception and dig lines repeat the zones of the serve or attack they answer; block lines carry the block
+zone (2, 3 or 4) as end zone and the number of blockers.
 
-| Line type     | Format                         | Parsed fields                                                                                                                                                  |
-|---------------|--------------------------------|----------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| Point         | `*p15:12` / `ap15:12`          | `point_visiting_score=15`, `point_home_score=12`; `*`=visiting scored, `a`=home scored                                                                         |
-| Rotation      | `*z3` / `az3`                  | `rotation_new_pos=3`                                                                                                                                           |
-| Substitution  | `*c12:17` / `ac12:17`          | `sub_out_jersey=12`, `sub_in_jersey=17`                                                                                                                        |
-| Lineup        | `*P18>LUp` / `aP18>LUp`        | `lineup_server_jersey=18`                                                                                                                                      |
-| Rally outcome | `a$$&H#` / `a$$DH#` / `a$$FH#` | `skill="H"`, `evaluation="#"` (kill) / `"="` (error) / `"!"` / `"/"`. `$$` char 3: `&`=hard, `D`=block/dig, `F`=freeball. All set `is_point_consequence=True`. |
+**Two lines for one point.** DataVolley records both sides of the rally-ending contact: ace `S#` and reception
+error `R=`, kill `A#` and block out `B=`, blocked attack `A/` and block point `B#`. The point line follows them.
 
-> **Score ordering:** Both `*p`/`ap` bodies and `[3SET]` score fields use **visiting-first** order
-> (`visiting:home` or `visiting-home`). This is the opposite of `[3TEAMS]` where the home team is index 0.
+**Green code.** `*$$&H#` / `a$$&H=` marks the outcome for a team that has no skill on the rally-ending
+contact: `#` = it won the point, `=` = it lost. DataVolley writes one when the point comes from an `S`, `A`,
+`E` or `F` of the other team (or from no skill at all), not after a `B` or a `D`.
+
+**Tail fields** (semicolon-separated after the code):
+
+| Position | Field                    | Notes                                                                                           |
+|----------|--------------------------|-------------------------------------------------------------------------------------------------|
+| 1        | `point_phase`            | `s` = point won in side-out, `p` = in break-point; only on the lines that close the rally        |
+| 2        | `attack_cone`            | Attack phase (name kept): `r` = attack after reception, `p`/`s` = transition of serving/receiving team; often empty |
+| 4, 5, 6  | `start/mid/end_coordinate` | Court grid index, see *Court Coordinate System*; `-1-1` = not set                             |
+| 7        | `video_time`             | `HH.MM.SS` (clock time, or video time when scouted from video)                                  |
+| 8        | `set_number`             |                                                                                                 |
+| 9        | `home_rotation_pos`      | Position (1–6) of the home setter — **not the score**                                           |
+| 10       | `visiting_rotation_pos`  | Position (1–6) of the visiting setter                                                           |
+| 11       | `serving_team`           | Video file number (name kept for compatibility)                                                 |
+| 12       | `video_frame`            | Video time in seconds (name kept for compatibility)                                             |
+| 13       | _(empty)_                |                                                                                                 |
+| 14–19    | `rotation_home_1..6`     | Home players in positions 1–6                                                                   |
+| 20–25    | `rotation_visiting_1..6` | Visiting players in positions 1–6                                                               |
 
 ---
 
@@ -764,39 +780,46 @@ All score columns are in **`visiting_score-home_score`** format.
 |--------------------------|---------|--------------------------------------------------------------------|
 | `event_order`            | INTEGER | Original line order                                                |
 | `raw`                    | TEXT    | Original unmodified line (guarantees lossless round-trip)          |
-| `team`                   | TEXT    | `H`=home, `V`=visiting                                             |
+| `team`                   | TEXT    | `H`=home (prefix `*`), `V`=visiting (prefix `a`)                  |
 | `player_number`          | INTEGER | Jersey number                                                      |
-| `skill`                  | TEXT    | S/R/E/A/B/D/F/T/O                                                  |
-| `skill_type`             | TEXT    | H/M/Q/U/T/O                                                        |
+| `skill`                  | TEXT    | S/R/E/A/B/D/F                                                      |
+| `skill_type`             | TEXT    | H/M/Q/T/U/N/O                                                      |
 | `evaluation`             | TEXT    | +/#/-//!/=                                                         |
 | `attack_code`            | TEXT    | Attack combination code                                            |
 | `setter_code`            | TEXT    | Setter call code                                                   |
-| `start_zone`             | TEXT    | Ball origin zone                                                   |
-| `end_zone`               | TEXT    | Ball destination zone                                              |
-| `end_subzone`            | TEXT    | 2–3 char directional suffix (RC, RS, LC, SC, SS, NRC, NRS, IRS, …) |
-| `point_phase`            | TEXT    | `"p"`=action won the point, `"s"`=in-rally, NULL=non-skill line    |
-| `attack_cone`            | TEXT    | `"r"`=cross, `"s"`=line, `"p"`=pipe (Attack events only)           |
+| `target_attack`          | TEXT    | Sets: F/B/C/P/S                                                    |
+| `start_zone`             | TEXT    | Start zone 1–9                                                     |
+| `end_zone`               | TEXT    | End zone 1–9 (or cone)                                             |
+| `end_subzone`            | TEXT    | A/B/C/D                                                            |
+| `skill_subtype`          | TEXT    | Skill subtype                                                      |
+| `num_players`            | TEXT    | Blockers / receivers                                               |
+| `special_code`           | TEXT    | Special code                                                       |
+| `custom_code`            | TEXT    | Custom code after position 15                                      |
+| `point_phase`            | TEXT    | `s`=point won in side-out, `p`=in break-point (rally-ending lines) |
+| `attack_cone`            | TEXT    | Attack phase: `r`=after reception, `p`/`s`=transition              |
+| `start_coordinate` …     | INTEGER | `start_coordinate`, `mid_coordinate`, `end_coordinate` (grid index) |
 | `video_time`             | TEXT    | HH.MM.SS                                                           |
 | `set_number`             | INTEGER | Set (1–5)                                                          |
-| `home_rotation_pos`      | INTEGER | Home team rotation position (1–6); NOT match score                 |
-| `visiting_rotation_pos`  | INTEGER | Visiting team rotation position (1–6); NOT match score             |
-| `serving_team`           | INTEGER | 1=home serving, 0=visitor serving                                  |
-| `video_frame`            | INTEGER |                                                                    |
+| `home_rotation_pos`      | INTEGER | Home setter position (1–6); NOT match score                        |
+| `visiting_rotation_pos`  | INTEGER | Visiting setter position (1–6); NOT match score                    |
+| `serving_team`           | INTEGER | Video file number (old name)                                       |
+| `video_frame`            | INTEGER | Video time in seconds (old name)                                   |
 | `rotation_home_1..6`     | INTEGER | Jersey numbers in each home rotation slot                          |
 | `rotation_visiting_1..6` | INTEGER | Jersey numbers in each visiting rotation slot                      |
-| `point_visiting_score`   | INTEGER | Running visiting score at time of point                            |
-| `point_home_score`       | INTEGER | Running home score at time of point                                |
+| `point_visiting_score`   | INTEGER | Visiting score after the point                                     |
+| `point_home_score`       | INTEGER | Home score after the point                                         |
 | `rotation_new_pos`       | INTEGER | New rotation position after `*z`/`az`                              |
 | `sub_out_jersey`         | INTEGER | Jersey leaving the court                                           |
 | `sub_in_jersey`          | INTEGER | Jersey entering the court                                          |
-| `lineup_server_jersey`   | INTEGER | Server jersey in lineup declaration                                |
+| `lineup_server_jersey`   | INTEGER | Setter jersey from `*P`/`aP` (old name, same as `setter_jersey`)   |
+| `setter_jersey`          | INTEGER | Setter jersey from `*P`/`aP`                                       |
 | `is_set_start`           | INTEGER | Set transition marker                                              |
 | `is_rotation`            | INTEGER | Rotation change                                                    |
 | `is_point`               | INTEGER | Point scored                                                       |
 | `is_substitution`        | INTEGER | Substitution                                                       |
 | `is_timeout`             | INTEGER | Timeout                                                            |
-| `is_point_consequence`   | INTEGER | Rally outcome (`$$&`, `$$D`, or `$$F`)                             |
-| `is_lineup`              | INTEGER | Lineup declaration                                                 |
+| `is_point_consequence`   | INTEGER | Green code (`$$&`)                                                 |
+| `is_lineup`              | INTEGER | Setter line (`*P`, with or without `>LUp`)                          |
 
 ### Other tables
 
@@ -821,34 +844,49 @@ All score columns are in **`visiting_score-home_score`** format.
 | `B`  | Block         |
 | `D`  | Dig / defence |
 | `F`  | Freeball      |
-| `T`  | Setter dump   |
-| `O`  | Other         |
+
+A setter dump is an attack (`A`) with its own attack code (for example `PP`).
 
 ### Skill type codes
 
-| Code | Meaning         |
-|------|-----------------|
-| `H`  | Jump / hard     |
-| `M`  | Medium          |
-| `Q`  | Quick           |
-| `U`  | Super (high)    |
-| `T`  | High ball       |
-| `O`  | Overhand / dump |
+| Code | Meaning (attacks and sets; serves use H float, M jump-float, Q jump spin) |
+|------|----------------------------------------------------------------------------|
+| `H`  | High ball                                                                  |
+| `M`  | Half ball                                                                  |
+| `Q`  | Quick                                                                      |
+| `T`  | Tense / push                                                               |
+| `U`  | Super                                                                      |
+| `N`  | Fast (e.g. opposite fast)                                                  |
+| `O`  | Other (tips, second touch, …)                                              |
 
 ### Evaluation codes
 
 | Code | Meaning                           |
 |------|-----------------------------------|
-| `+`  | Positive                          |
-| `#`  | Point (ace / kill / direct block) |
-| `-`  | Negative                          |
-| `/`  | Slash                             |
-| `!`  | Excellent                         |
-| `=`  | Error                             |
+| `#`  | Perfect / point (ace, kill, block point)                          |
+| `+`  | Positive                                                          |
+| `!`  | OK; for attacks: blocked and covered                              |
+| `-`  | Negative; for blocks: touch                                       |
+| `/`  | Poor; reception/dig straight back over the net; attack blocked (point lost); block invasion |
+| `=`  | Error (point lost); for blocks: block out                         |
+
+`[3WINNINGSYMBOLS]` says which evaluations end the rally: see *Undecoded Fields*.
 
 ---
 
 ## Court Coordinate System
+
+### Scout coordinates
+
+Tail fields 4–6 of `[3SCOUT]` use a grid over the **whole court**: index = `x + (y - 1) * 100`, with
+`x` = 1..100 across and `y` = 1..101 along the court. The court lines are at cells 11–90 across (80 cells for 9 m)
+and 11–91 along (81 cells for 18 m), net in the middle: cells outside are outside the court.
+In court units (as the `datavolley` R package) `x = 0.5 + (xi - 10.5) * 3/80`, `y = 0.5 + (yi - 10.5) * 6/81`:
+court from 0.5 to 3.5 across and 0.5 to 6.5 along, net at 3.5.
+Coordinates follow the video, so teams change half between sets: the half a ball comes from is in its start
+coordinate.
+
+### Attack combination and setter call positions
 
 All four-digit integers in `attack_combination.position` and `setter_call.x1/y1/x2` use **packed `YYXX`
 encoding**, representing positions on DataVolley's half-court canvas.
@@ -953,9 +991,10 @@ Fields `field_l2_0`, `field_l2_1`, `field_l2_3`, `field_l2_4`, `field_l2_5`, `fi
 
 ### `[3WINNINGSYMBOLS]`
 
-Stored as an opaque string (e.g. `=~~~#~~~=~~~~~~~=...`). Each character likely maps to a per-rally outcome
-(`=`=error, `#`=ace, `~`=neutral, `/`=slash), but the exact correspondence to the `[3SCOUT]` sequence has
-not been confirmed.
+Decoded: 56 characters = 7 skills × 8, in the order S, R, A, B, D, E, F. For each skill the first 4
+characters are the evaluations that lose the point and the last 4 those that win it (`~` = none).
+The default `=~~~#~~~=~~~~~~~=/~~#~~~=/~~#~~~=~~~~~~~=~~~~~~~=~~~~~~~` reads: serve `=` loses, `#` wins;
+reception `=` loses; attack and block `=` and `/` lose, `#` wins; dig, set and freeball `=` loses.
 
 ### `[3RESERVE]`
 
@@ -968,18 +1007,17 @@ Present in the file structure but not read. No content observed.
 - **No official specification.** The format was reverse-engineered from real files.
 - **Format version.** Targets DataVolley 4.x format `2.0`. The lite edition produces shorter `[3MATCH]` lines
   and omits encoded duplicate fields.
-- **Encoding.** Files are Windows-1252. The parser uses `errors="replace"` for robustness.
+- **Encoding.** DataVolley 4 writes UTF-8, older versions Windows-1252. The parser tries UTF-8 first and
+  falls back to Windows-1252; the export writes the file in the encoding it was read in.
 - **Round-trip fidelity.** Scout lines are lossless (replayed from `raw`). Other sections are reconstructed from
   parsed fields and may differ in trailing whitespace or empty field representation.
 - **Set limit.** Only up to 5 sets are parsed from `[3SET]`.
-- **Score ordering.** `[3SET]` and point-line scores are visiting-first (`visiting-home`), the inverse of
-  `[3TEAMS]` ordering. Queries joining these tables must account for this inversion.
+- **Score ordering.** `[3SET]` and point-line scores are home-first (`home-visiting`), like `[3TEAMS]`.
 
 ---
 
 ## To Do
 
-- Decode `[3WINNINGSYMBOLS]` — replay scout events in order and compare symbol sequence to serve evaluations.
 - Confirm `[3MATCH]` `field9`/`field11` meaning using files from a different league or gender category.
 - Resolve `[3MORE]` `duration1`/`duration2` semantics using files with known warm-up times.
 - Add a test suite with sample `.dvw` files.
@@ -988,6 +1026,33 @@ Present in the file structure but not read. No content observed.
 ---
 
 ## Release Notes
+
+### v0.5.0 — 2026-12-08
+
+Checked against three DataVolley 4 files and the openvolley `datavolley` R package. The round trip of those files
+is now identical byte for byte.
+
+**Corrections**
+
+- Team prefix: `*` is the **home** team and `a` the visiting team (`team` was swapped: `H` ↔ `V`).
+- Point lines (`*p25:16`) and `[3SET]` scores are **home-first**; `point_home_score`/`point_visiting_score` were swapped.
+- `*P` lines name the setter, not the server; `*P1` without `>LUp` is a setter change during the set.
+- `[3PLAYERS]` starting position `*` means "entered as a substitute", not "serves first".
+- Scout tail field 11 is the video file number and field 12 the video time in seconds
+  (columns `serving_team` and `video_frame` keep their old names).
+- `point_phase`: `s`/`p` = point won in side-out / break-point; `attack_cone` holds the attack phase.
+- Skill codes are now read at fixed positions. Before, zones were read from the wrong characters
+  (for example `V8~16~H2` gave end zone `H2`) and the skill type `N` was not recognised.
+
+**New**
+
+- `scout_event`: `target_attack`, `skill_subtype`, `num_players`, `special_code`, `custom_code`,
+  `start_coordinate`, `mid_coordinate`, `end_coordinate`, `setter_jersey`.
+- UTF-8 files (DataVolley 4) are read as UTF-8 and written back in the same encoding (`file_header.encoding`).
+- Empty header keys such as `GENERATOR-IDP:` are kept, so they are no longer lost in the round trip.
+- `[3WINNINGSYMBOLS]` decoded.
+
+Existing databases are upgraded in place (new columns are added); re-import a match to fill the new fields.
 
 ### v0.4.0 — 2026-06-03
 

@@ -7,6 +7,19 @@ from typing import Optional
 ENCODING = "windows-1252"
 
 
+def decode_dvw(raw: bytes) -> tuple[str, str]:
+    """Decode file bytes: UTF-8 when valid (DataVolley 4), otherwise Windows-1252 (older versions).
+
+    Returns (text, encoding) so the file can be written back in the same encoding.
+    """
+    if raw.startswith(b"\xef\xbb\xbf"):
+        raw = raw[3:]
+    try:
+        return raw.decode("utf-8"), "utf-8"
+    except UnicodeDecodeError:
+        return raw.decode(ENCODING, errors="replace"), ENCODING
+
+
 # ── helpers ───────────────────────────────────────────────────────────────────
 
 def _split(line: str) -> list[str]:
@@ -47,6 +60,8 @@ class FileHeader:
     lastchange_rel: Optional[str] = None
     lastchange_ver: Optional[str] = None
     lastchange_nam: Optional[str] = None
+    # Text encoding of the source file: "utf-8" (DataVolley 4) or "windows-1252" (older versions)
+    encoding: Optional[str] = None
 
 
 @dataclass
@@ -152,14 +167,14 @@ class MoreInfo:
 class SetScore:
     """Score snapshots for one set from [3SET].
 
-    All score fields are in visiting-first order: "visiting-home"
-    (e.g. "25-21" means visiting scored 25, home scored 21).
-    This is the *opposite* of the [3TEAMS] ordering where the home
-    team is listed first.
+    All score fields are in home-first order: "home-visiting"
+    (e.g. "25-21" means the home team, the first one in [3TEAMS], scored 25).
+    The partial scores are taken when the leading team first reaches 8, 16 and 21;
+    a one-digit first number is padded with a space ("8 -5").
     """
     set_number: int = 0
     played: Optional[bool] = None
-    # scores are "visiting_score-home_score" (visiting team first)
+    # scores are "home_score-visiting_score" (home team first, as in [3TEAMS])
     score_8: Optional[str] = None
     score_16: Optional[str] = None
     score_21: Optional[str] = None
@@ -266,60 +281,73 @@ class ScoutEvent:
     """
     Single play-by-play event from [3SCOUT].
 
-    Regular skill line format:
-        [*|a]<nn><skill>[type][eval][attack|setter][~zone~target[subzone]]
-        ;[point_phase];[attack_cone];;;;;;[video_time];[set];[home_rot_pos];[visiting_rot_pos];[serving];[frame];;[rot_h1..6];[rot_v1..6];
+    Line format (fields separated by ";"):
+        [0]  code (see below)
+        [1]  point_phase   "s" = point won in side-out, "p" = point won in break-point;
+                           written only on the lines that close the rally (and their green code)
+        [2]  attack_phase  attacks only, often empty: "r" = first attack after reception,
+                           "p" = transition attack of the serving team, "s" = of the receiving team
+        [3]  (empty)
+        [4]  start_coordinate, [5] mid_coordinate, [6] end_coordinate
+                           court grid index 1..10100 (x + (y-1)*100), "-1-1" = not set
+        [7]  time HH.MM.SS (wall clock, or video time when scouted from video)
+        [8]  set number
+        [9]  home setter position (1-6), [10] visiting setter position (1-6)
+        [11] video file number, [12] video time in seconds
+        [13] (empty)
+        [14-19] home players in positions 1..6, [20-25] visiting players in positions 1..6
 
-    Prefix: * = visiting team, a = home team.
-    Special prefixes: **Nset=set boundary, *z/az=rotation, *p/ap=point,
-                      ac/*c=substitution, aT/*T=timeout,
-                      $$&/$$D/$$F=rally outcome, *P/aP=lineup declaration.
+    Team prefix: "*" = HOME team (first in [3TEAMS], [3PLAYERS-H]), "a" = VISITING team.
 
-    IMPORTANT – tail fields 9 and 10 (home_rotation_pos / visiting_rotation_pos):
-        These store the current *rotation position* (1–6) of each team,
-        NOT the match score. Actual running scores are found in the body
-        of *p / ap point lines as "visiting_score:home_score".
+    Skill code: fixed positions after prefix and two-digit jersey ("$$" = unknown player):
+        skill (S R E A B D F), skill type (H M Q T U N O), evaluation (# + ! - / =),
+        attack code or setter call (2 chars, e.g. X5, V6, K1), target attack (set type: F B C P S),
+        start zone, end zone (1-9), end subzone (A-D), skill subtype, number of players, special code,
+        then an optional custom code. "~" fills an empty position. DataVolley 4 always writes the
+        first 15 characters; older versions drop the trailing "~".
 
-    Rotation tail fields 14–25 are 12 individual jersey-number fields:
-        positions 14–19 = home team rotation slots 1–6
-        positions 20–25 = visiting team rotation slots 1–6
-
-    Set scores in [3SET] and point-line bodies use visiting-first ordering.
-
-    Special-line formats:
-        *z3 / az3        — rotation: team rotated to position 3
-        *p15:12 / ap…    — point scored; body = "visiting:home" running score
-                           (*=visiting scored, a=home scored)
-        *c12:17 / ac…    — substitution: jersey 12 out, jersey 17 in
-        *P18>LUp / aP…   — lineup declaration at set start (jersey=server)
-        a$$&H# / *$$&H=  — rally outcome (hard attack): H=hard, #=kill, ==opponent error
-        a$$DH# / *$$DH!  — rally outcome (block/dig consequence)
-        a$$FH#           — rally outcome (freeball consequence)
+    Other lines:
+        **Nset            end of set N (field [8] already holds the next set)
+        *p15:12 / ap…     point to "*"/"a"; running score home:visiting
+        *z3 / az3         setter position of that team (">LUp" = starting lineup)
+        *P07 / aP07       setter of that team (">LUp" = starting lineup; without it = setter change)
+        *c12:17 / ac…     substitution, jersey 12 out, 17 in
+        *T / aT           timeout
+        *$$&H# / a$$&H=   "green code": rally outcome with no skill for that team,
+                          # = that team won the point, = = it lost. DataVolley writes one when the
+                          point comes from an S, A, E or F of the other team, not after a B or D.
     """
     raw: str = ""
 
-    team: Optional[str] = None          # H or V
+    team: Optional[str] = None          # H (prefix "*") or V (prefix "a")
     player_number: Optional[int] = None
-    skill: Optional[str] = None         # S R E A B D F T O
-    skill_type: Optional[str] = None
-    evaluation: Optional[str] = None    # + # - / ! =
-    attack_code: Optional[str] = None
-    setter_code: Optional[str] = None
+    skill: Optional[str] = None         # S R E A B D F
+    skill_type: Optional[str] = None    # H M Q T U N O
+    evaluation: Optional[str] = None    # # + ! - / =
+    attack_code: Optional[str] = None   # attacks: combination code (X5, V6, …)
+    setter_code: Optional[str] = None   # sets: setter call (K1, KB, …)
+    target_attack: Optional[str] = None  # sets: F front, B back, C centre, P pipe, S setter
     start_zone: Optional[str] = None
     end_zone: Optional[str] = None
-    # 2–3 char directional suffix after end zone: RC, RS, LC, SC, SS, NRC, NRS, IRS, …
-    end_subzone: Optional[str] = None
-    # Confirmed: "p"=action won the point (kill/ace/block/error), "s"=in-rally action, empty=non-skill line
-    point_phase: Optional[str] = None
-    # Confirmed: attack direction cone, Attack events only — "r"=cross/right, "s"=straight/line, "p"=pipe/back-center
+    end_subzone: Optional[str] = None   # A B C D
+    skill_subtype: Optional[str] = None
+    num_players: Optional[str] = None   # blockers / receivers
+    special_code: Optional[str] = None
+    custom_code: Optional[str] = None
+    point_phase: Optional[str] = None   # "s" side-out, "p" break-point (rally-ending lines only)
+    # Attack phase (tail field 2); the name "attack_cone" is kept for database compatibility.
     attack_cone: Optional[str] = None
+    start_coordinate: Optional[int] = None
+    mid_coordinate: Optional[int] = None
+    end_coordinate: Optional[int] = None
     video_time: Optional[str] = None
     set_number: Optional[int] = None
-    # tail[9]: home team current rotation position (1–6), NOT match score
+    # tail[9]/[10]: setter position (1–6) of each team, NOT the score
     home_rotation_pos: Optional[int] = None
-    # tail[10]: visiting team current rotation position (1–6), NOT match score
     visiting_rotation_pos: Optional[int] = None
-    serving_team: Optional[int] = None  # 1=home, 0=visiting
+    # tail[11] is the video file number; the name "serving_team" is kept for database compatibility
+    serving_team: Optional[int] = None
+    # tail[12] is the video time in seconds; the name "video_frame" is kept for database compatibility
     video_frame: Optional[int] = None
     # Individual rotation jersey fields (tail positions 14–19 and 20–25)
     rotation_home_1: Optional[int] = None
@@ -344,7 +372,7 @@ class ScoutEvent:
     is_lineup: bool = False
 
     # Parsed fields for special event types
-    # For is_point=True: running score extracted from body (*p / ap lines)
+    # For is_point=True: running score from the body (*p / ap lines are home:visiting)
     point_visiting_score: Optional[int] = None
     point_home_score: Optional[int] = None
     # For is_rotation=True: new rotation position
@@ -352,8 +380,10 @@ class ScoutEvent:
     # For is_substitution=True: players in/out
     sub_out_jersey: Optional[int] = None
     sub_in_jersey: Optional[int] = None
-    # For is_lineup=True: jersey number of the server
+    # For is_lineup=True: jersey number of the setter (*P/aP lines).
+    # "lineup_server_jersey" is the old name, kept for database compatibility.
     lineup_server_jersey: Optional[int] = None
+    setter_jersey: Optional[int] = None
 
 
 @dataclass
@@ -391,7 +421,8 @@ def _parse_header(lines: list[str]) -> FileHeader:
             key = _ALIASES.get(key, key)
             val = val.strip()
             if hasattr(h, key):
-                setattr(h, key, val or None)
+                # keep present-but-empty keys ("GENERATOR-IDP:") as "" so they are written back
+                setattr(h, key, val)
     return h
 
 
@@ -480,7 +511,7 @@ def _parse_sets(lines: list[str]) -> list[SetScore]:
         result.append(SetScore(
             set_number=i + 1,
             played=_bool(p[0]) if p else None,
-            # All score fields are "visiting_score-home_score" (visiting first)
+            # All score fields are "home_score-visiting_score" (home first)
             score_8=_str(p[1]) if len(p) > 1 else None,
             score_16=_str(p[2]) if len(p) > 2 else None,
             score_21=_str(p[3]) if len(p) > 3 else None,
@@ -571,87 +602,81 @@ def _parse_video(lines: list[str]) -> list[VideoFile]:
     return result
 
 
+def _coordinate(v: str) -> Optional[int]:
+    n = _int(v)
+    return n if n is not None and 1 <= n <= 10100 else None
+
+
+def _team(prefix: str) -> str:
+    # "*" is the home team (first in [3TEAMS]), "a" the visiting team
+    return "H" if prefix == "*" else "V"
+
+
 def _parse_scout_event(line: str) -> ScoutEvent:  # noqa: C901
     """Decode one scout line into a ScoutEvent; raw line always preserved."""
     ev = ScoutEvent(raw=line.rstrip("\r\n"))
     raw = ev.raw
 
-    # set boundary marker e.g. "**2set"
+    # end-of-set marker e.g. "**1set" (field [8] already holds the next set number)
     if raw.startswith("**") and "set" in raw.lower():
         ev.is_set_start = True
         p = raw.split(";")
         if len(p) >= 11:
             ev.set_number = _int(p[8])
-            # tail[9] and [10] = rotation positions, not scores
             ev.home_rotation_pos = _int(p[9])
             ev.visiting_rotation_pos = _int(p[10])
+        if len(p) >= 13:
+            ev.serving_team = _int(p[11])
+            ev.video_frame = _int(p[12])
         return ev
 
     parts = raw.split(";")
     if len(parts) >= 16:
         ev.point_phase = _str(parts[1])
         ev.attack_cone = _str(parts[2])
+        ev.start_coordinate = _coordinate(parts[4])
+        ev.mid_coordinate = _coordinate(parts[5])
+        ev.end_coordinate = _coordinate(parts[6])
         ev.video_time = _str(parts[7])
         ev.set_number = _int(parts[8])
-        # tail[9] = home rotation position (1–6), NOT the score
+        # tail[9]/[10] = setter position (1–6) of home / visiting team, NOT the score
         ev.home_rotation_pos = _int(parts[9])
-        # tail[10] = visiting rotation position (1–6), NOT the score
         ev.visiting_rotation_pos = _int(parts[10])
-        ev.serving_team = _int(parts[11])
-        ev.video_frame = _int(parts[12])
+        ev.serving_team = _int(parts[11])  # video file number
+        ev.video_frame = _int(parts[12])   # video time in seconds
         # tail[13] is always empty (structural separator); skip it
-        # tail[14-19] = home rotation jerseys (6 individual fields)
-        if len(parts) > 14:
-            ev.rotation_home_1 = _int(parts[14])
-        if len(parts) > 15:
-            ev.rotation_home_2 = _int(parts[15])
-        if len(parts) > 16:
-            ev.rotation_home_3 = _int(parts[16])
-        if len(parts) > 17:
-            ev.rotation_home_4 = _int(parts[17])
-        if len(parts) > 18:
-            ev.rotation_home_5 = _int(parts[18])
-        if len(parts) > 19:
-            ev.rotation_home_6 = _int(parts[19])
-        # tail[20-25] = visiting rotation jerseys (6 individual fields)
-        if len(parts) > 20:
-            ev.rotation_visiting_1 = _int(parts[20])
-        if len(parts) > 21:
-            ev.rotation_visiting_2 = _int(parts[21])
-        if len(parts) > 22:
-            ev.rotation_visiting_3 = _int(parts[22])
-        if len(parts) > 23:
-            ev.rotation_visiting_4 = _int(parts[23])
-        if len(parts) > 24:
-            ev.rotation_visiting_5 = _int(parts[24])
-        if len(parts) > 25:
-            ev.rotation_visiting_6 = _int(parts[25])
+        rot = [_int(parts[i]) if len(parts) > i else None for i in range(14, 26)]
+        (ev.rotation_home_1, ev.rotation_home_2, ev.rotation_home_3,
+         ev.rotation_home_4, ev.rotation_home_5, ev.rotation_home_6,
+         ev.rotation_visiting_1, ev.rotation_visiting_2, ev.rotation_visiting_3,
+         ev.rotation_visiting_4, ev.rotation_visiting_5, ev.rotation_visiting_6) = rot
 
-    body = parts[0] if parts else raw
+    body = parts[0].strip() if parts else raw
+    if not body or body[0] not in "*a":
+        return ev
 
-    # rotation: *z3 or az3 — team rotated to position N
-    if body.startswith(("*z", "az")):
+    # setter position: *z3 or az3
+    if body[1:2] == "z":
         ev.is_rotation = True
-        ev.team = "V" if body[0] == "*" else "H"
-        ev.rotation_new_pos = _int(body[2:])
+        ev.team = _team(body[0])
+        m = re.match(r"[a*]z(\d)", body)
+        ev.rotation_new_pos = int(m.group(1)) if m else None
         return ev
 
-    # point: *p or ap — score in body as "visiting:home"
-    # *=visiting scored, a=home scored
-    if body.startswith(("*p", "ap")):
+    # point: *p25:16 — point to that team, score home:visiting
+    if body[1:2] == "p":
         ev.is_point = True
-        ev.team = "V" if body[0] == "*" else "H"
-        score_str = body[2:]
-        m = re.match(r"(\d+):(\d+)", score_str)
+        ev.team = _team(body[0])
+        m = re.match(r"[a*]p(\d+):(\d+)", body)
         if m:
-            ev.point_visiting_score = int(m.group(1))
-            ev.point_home_score = int(m.group(2))
+            ev.point_home_score = int(m.group(1))
+            ev.point_visiting_score = int(m.group(2))
         return ev
 
-    # substitution: *c12:17 or ac12:17 — jersey out:in
-    if body.startswith(("ac", "*c")):
+    # substitution: *c12:17 — jersey out:in
+    if body[1:2] == "c":
         ev.is_substitution = True
-        ev.team = "V" if body[0] == "*" else "H"
+        ev.team = _team(body[0])
         m = re.match(r"[a*]c(\d+):(\d+)", body)
         if m:
             ev.sub_out_jersey = int(m.group(1))
@@ -659,72 +684,58 @@ def _parse_scout_event(line: str) -> ScoutEvent:  # noqa: C901
         return ev
 
     # timeout
-    if body in ("aT", "*T"):
+    if body[1:] == "T":
         ev.is_timeout = True
-        ev.team = "V" if body[0] == "*" else "H"
+        ev.team = _team(body[0])
         return ev
 
-    # rally outcome: a$$&H# / *$$&H= (hard attack), a$$DH# (block/dig consequence), a$$FH# (freeball consequence)
-    # Second char: & = hard attack end, D = block/dig, F = freeball exchange
-    # Third char: H = Hard attack skill; fourth char: #=kill, ==error, !=excellent, /=slash
-    if "$$" in body and len(body) >= 5 and body[body.index("$$") + 2] in "&DF":
+    # green code: *$$&H# — rally outcome with no skill for that team
+    if body[1:4] == "$$&" or (body[1:3] == "$$" and body[3:4] in "DF" and len(body) >= 5 and body[4] in "HMQTUNO"):
         ev.is_point_consequence = True
-        ev.team = "V" if body.startswith("*") else "H"
-        m = re.match(r"[a*]\$\$([&DF])([A-Z])([#=!/]?)", body)
+        ev.team = _team(body[0])
+        m = re.match(r"[a*]\$\$([&DF])([A-Z])([#=!/+-]?)", body)
         if m:
-            ev.skill = m.group(2)       # H = Hard attack skill type
-            ev.evaluation = m.group(3)  # # = kill/point, = = opponent error
+            ev.skill_type = m.group(2)
+            ev.skill = m.group(2)        # kept for compatibility with older databases
+            ev.evaluation = m.group(3) or None
         return ev
 
-    # lineup declaration: *P18>LUp or aP18>LUp (set start or mid-set change)
-    if ">LUp" in body or body.startswith(("aP", "*P")):
+    # setter: *P07>LUp (starting lineup) or *P1 (setter change during the set)
+    if body[1:2] == "P":
         ev.is_lineup = True
-        ev.team = "V" if body[0] == "*" else "H"
+        ev.team = _team(body[0])
         m = re.match(r"[a*]P(\d+)", body)
         if m:
-            ev.lineup_server_jersey = int(m.group(1))
+            ev.setter_jersey = ev.lineup_server_jersey = int(m.group(1))
         return ev
 
-    # regular skill event: [*|a]<nn><skill>[type][eval]...
-    if len(body) < 4:
+    # skill code at fixed positions
+    m = re.match(r"([a*])(\d{1,2}|\$\$)([SREABDF])(.*)$", body)
+    if not m:
         return ev
-    ev.team = "V" if body[0] == "*" else "H"
-    if not body[1:3].isdigit():
-        return ev
-    ev.player_number = int(body[1:3])
+    ev.team = _team(m.group(1))
+    ev.player_number = None if m.group(2) == "$$" else int(m.group(2))
+    ev.skill = m.group(3)
+    r = m.group(4)
 
-    tail = body[3:]
+    def at(i: int) -> Optional[str]:
+        return r[i] if len(r) > i and r[i] != "~" else None
 
-    if not tail:
-        return ev
-    ev.skill = tail[0]
-    tail = tail[1:]
-
-    if tail and tail[0] in "HMQUTOhmuqto":
-        ev.skill_type = tail[0]
-        tail = tail[1:]
-
-    if tail and tail[0] in "+#-/!=":
-        ev.evaluation = tail[0]
-        tail = tail[1:]
-
-    # setter call e.g. K1F, K2B, KFF
-    sc_m = re.match(r"(K[A-Z0-9]{1,2})", tail)
-    if sc_m:
-        ev.setter_code = sc_m.group(1)
-        tail = tail[len(sc_m.group(1)):]
-
-    # attack combo + zones e.g. V5~45~H2RC  or ~~F  or ~~B
-    # end_subzone is 0–3 chars: RC, RS, LC, SC, SS, NRC, NRS, IRS, etc.
-    ac_m = re.match(r"([A-Z~]{2})~(\d{2})~([A-Z]\d)([A-Z]{0,3})", tail)
-    if ac_m:
-        raw_ac = ac_m.group(1).replace("~", "")
-        if raw_ac:
-            ev.attack_code = raw_ac
-        ev.start_zone = ac_m.group(2)
-        ev.end_zone = ac_m.group(3)
-        ev.end_subzone = ac_m.group(4) or None
-
+    ev.skill_type = at(0)
+    ev.evaluation = at(1)
+    code = r[2:4].replace("~", "") or None
+    if ev.skill == "E":
+        ev.setter_code = code
+    else:
+        ev.attack_code = code
+    ev.target_attack = at(4)
+    ev.start_zone = at(5)
+    ev.end_zone = at(6)
+    ev.end_subzone = at(7)
+    ev.skill_subtype = at(8)
+    ev.num_players = at(9)
+    ev.special_code = at(10)
+    ev.custom_code = r[11:].rstrip("~") or None
     return ev
 
 
@@ -738,7 +749,7 @@ def parse_dvw(path: str) -> DvwFile:
     dvw = DvwFile(source_path=path)
 
     with open(path, "rb") as fh:
-        text = fh.read().decode(ENCODING, errors="replace")
+        text, encoding = decode_dvw(fh.read())
 
     current: str | None = None
     buf: list[str] = []
@@ -786,4 +797,5 @@ def parse_dvw(path: str) -> DvwFile:
     if current is not None:
         flush(current, buf)
 
+    dvw.header.encoding = encoding
     return dvw
